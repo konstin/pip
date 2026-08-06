@@ -248,7 +248,10 @@ def package_wheel_requirement_url(
     return _package_dist_url(pylock_path_or_url, package_wheel.path, package_wheel.url)
 
 
-def _get_pylock_path_or_url_content(path_or_url: str, session: PipSession) -> str:
+def _get_pylock_path_or_url_content(
+    path_or_url: str, session: PipSession
+) -> tuple[str, str]:
+    """Return the effective location and content of a pylock file."""
     # TODO: refactor - this is similar to req_file.get_file_content
     scheme = urlsplit(path_or_url).scheme
     # Pip has special support for file:// URLs (LocalFSAdapter).
@@ -258,10 +261,10 @@ def _get_pylock_path_or_url_content(path_or_url: str, session: PipSession) -> st
 
         resp = session.get(path_or_url)
         raise_for_status(resp)
-        return resp.text
+        return resp.url, resp.text
 
     # Assume this is a bare path.
-    return Path(path_or_url).read_text(encoding="utf-8")
+    return path_or_url, Path(path_or_url).read_text(encoding="utf-8")
 
 
 def select_from_pylock_path_or_url(
@@ -269,12 +272,15 @@ def select_from_pylock_path_or_url(
     session: PipSession,
 ) -> Iterator[
     tuple[
+        str,
         Package,
         PackageVcs | PackageDirectory | PackageArchive | PackageWheel | PackageSdist,
     ]
 ]:
     try:
-        pylock_content = _get_pylock_path_or_url_content(pylock_path_or_url, session)
+        pylock_location, pylock_content = _get_pylock_path_or_url_content(
+            pylock_path_or_url, session
+        )
     except DiagnosticPipError:
         raise
     except Exception as exc:
@@ -292,7 +298,8 @@ def select_from_pylock_path_or_url(
     try:
         # TODO: for completeness, pylock.select should support preferring sdist
         # over wheels to support --no-binary
-        yield from lock.select()
+        for package, package_dist in lock.select():
+            yield pylock_location, package, package_dist
     except Exception as exc:
         raise InstallationError(
             f"Cannot select requirements from pylock file {pylock_path_or_url!r}: {exc}"

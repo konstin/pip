@@ -1,7 +1,11 @@
+import hashlib
 import json
 from pathlib import Path
 
+from werkzeug.wrappers import Response
+
 from tests.lib import PipTestEnvironment, TestData
+from tests.lib.server import file_response, make_mock_server, server_running
 
 
 def test_install_pylock(
@@ -184,6 +188,52 @@ def test_install_remote_pylock_preserves_network_diagnostic(
     assert "<ConnectionFailedError: connection-failed>" not in result.stderr
     assert "connection-failed" in result.stderr
     assert "127.0.0.1" in result.stderr
+
+
+def test_install_redirected_remote_pylock_uses_response_url(
+    script: PipTestEnvironment,
+    data: TestData,
+) -> None:
+    wheel = data.packages / "simplewheel-2.0-1-py2.py3-none-any.whl"
+    wheel_hash = hashlib.sha256(wheel.read_bytes()).hexdigest()
+    pylock_content = f"""\
+lock-version = "1.0"
+created-by = "test"
+
+[[packages]]
+name = "simplewheel"
+version = "2.0"
+
+[[packages.wheels]]
+name = "{wheel.name}"
+path = "artifacts/{wheel.name}"
+
+[packages.wheels.hashes]
+sha256 = "{wheel_hash}"
+"""
+    server = make_mock_server()
+    server.mock.side_effect = [
+        Response(status=302, headers={"Location": "/releases/v1/pylock.toml"}),
+        Response(pylock_content, content_type="text/plain"),
+        file_response(wheel),
+    ]
+    initial_url = f"http://{server.host}:{server.port}/locks/pylock.latest.toml"
+
+    with server_running(server):
+        result = script.pip(
+            "install",
+            "--no-cache-dir",
+            "--no-index",
+            "--dry-run",
+            "-r",
+            initial_url,
+            allow_stderr_warning=True,
+        )
+
+    assert "Would install simplewheel-2.0" in result.stdout
+    requested_paths = [call.args[0]["PATH_INFO"] for call in server.mock.call_args_list]
+    assert f"/releases/v1/artifacts/{wheel.name}" in requested_paths
+    assert f"/locks/artifacts/{wheel.name}" not in requested_paths
 
 
 def test_install_pylock_invalid_lockfile(

@@ -367,13 +367,15 @@ class RequirementCommand(IndexGroupCommand):
                     "It may be removed/changed in a future release "
                     "without prior warning."
                 )
-                for package, package_dist in select_from_pylock_path_or_url(
-                    filename, session=session
-                ):
+                for (
+                    pylock_location,
+                    package,
+                    package_dist,
+                ) in select_from_pylock_path_or_url(filename, session=session):
                     req_to_add, locked_link = install_req_from_pylock_package(
                         package,
                         package_dist,
-                        filename,
+                        pylock_location,
                         user_supplied=True,
                     )
                     requirements.append(req_to_add)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -21,8 +22,11 @@ from pip._internal.utils.pylock import (
     package_sdist_requirement_url,
     package_vcs_requirement_url,
     package_wheel_requirement_url,
+    select_from_pylock_path_or_url,
 )
 from pip._internal.utils.urls import path_to_url
+
+from tests.lib.requests_mocks import MockResponse
 
 
 def _adapt_full_path_url(url: str) -> str:
@@ -30,6 +34,41 @@ def _adapt_full_path_url(url: str) -> str:
     if sys.platform == "win32" and url.startswith("file:///"):
         return url.replace("file:///", path_to_url("/a")[:-1])
     return url
+
+
+def test_select_from_redirected_pylock_uses_response_url() -> None:
+    response = MockResponse(b"""\
+lock-version = "1.0"
+created-by = "test"
+
+[[packages]]
+name = "demo"
+version = "1.0"
+
+[[packages.wheels]]
+name = "demo-1.0-py3-none-any.whl"
+path = "artifacts/demo-1.0-py3-none-any.whl"
+
+[packages.wheels.hashes]
+sha256 = "aaa"
+""")
+    response.url = "https://cdn.example/releases/v1/pylock.toml"
+    session = mock.Mock()
+    session.get.return_value = response
+
+    [(pylock_location, package, package_dist)] = list(
+        select_from_pylock_path_or_url(
+            "https://index.example/locks/latest.pylock.toml",
+            session,
+        )
+    )
+
+    assert pylock_location == response.url
+    assert package.name == "demo"
+    assert isinstance(package_dist, PackageWheel)
+    assert package_wheel_requirement_url(pylock_location, package_dist) == (
+        "https://cdn.example/releases/v1/artifacts/demo-1.0-py3-none-any.whl"
+    )
 
 
 @pytest.mark.parametrize(
