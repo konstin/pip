@@ -6,6 +6,7 @@ import email.message
 import logging
 import mimetypes
 import os
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from http import HTTPStatus
@@ -39,17 +40,37 @@ from pip._internal.utils.misc import format_size, redact_auth_from_url, splitext
 
 logger = logging.getLogger(__name__)
 
+_CONTENT_RANGE_RE = re.compile(r"bytes (\d+)-(\d+)/(\d+)", re.IGNORECASE)
+
 
 def _get_http_response_size(resp: Response) -> int | None:
     try:
         size = int(resp.headers["content-length"])
     except (ValueError, KeyError, TypeError):
         return None
-    # A negative length would make _FileDownload.is_incomplete() report a
-    # truncated download as complete, so treat it as unknown instead.
+    # A negative length would make an ordinary download impossible to validate,
+    # so treat it as unknown instead.
     if size < 0:
         return None
     return size
+
+
+def _get_http_response_content_range(resp: Response) -> tuple[int, int, int] | None:
+    value = resp.headers.get("content-range")
+    if value is None:
+        return None
+
+    match = _CONTENT_RANGE_RE.fullmatch(value.strip())
+    if match is None:
+        return None
+
+    try:
+        start, end, total = (int(part) for part in match.groups())
+    except ValueError:
+        return None
+    if start > end or end >= total:
+        return None
+    return start, end, total
 
 
 def _get_http_response_etag_or_last_modified(resp: Response) -> str | None:
@@ -167,8 +188,8 @@ class _FileDownload:
     bytes_received: int = 0
     reattempts: int = 0
 
-    def is_incomplete(self) -> bool:
-        return bool(self.size is not None and self.bytes_received < self.size)
+    def is_complete(self) -> bool:
+        return self.size is None or self.bytes_received == self.size
 
     def write_chunk(self, data: bytes) -> None:
         self.bytes_received += len(data)
@@ -213,7 +234,7 @@ class Downloader:
         with open(filepath, "wb") as content_file:
             download = _FileDownload(link, content_file, download_size)
             self._process_response(download, resp)
-            if download.is_incomplete():
+            if not download.is_complete():
                 self._attempt_resumes_or_redownloads(download, resp)
 
         content_type = resp.headers.get("Content-Type", "")
@@ -243,7 +264,11 @@ class Downloader:
     ) -> None:
         """Attempt to resume/restart the download if connection was dropped."""
 
-        while download.reattempts < self._resume_retries and download.is_incomplete():
+        while (
+            download.reattempts < self._resume_retries
+            and download.size is not None
+            and download.bytes_received < download.size
+        ):
             assert download.size is not None
             download.reattempts += 1
             logger.warning(
@@ -255,6 +280,8 @@ class Downloader:
 
             try:
                 resume_resp = self._http_get_resume(download, should_match=first_resp)
+                resume_start = None
+                expected_response_size = None
                 # Fallback: if the server responded with 200 (i.e., the file has
                 # since been modified or range requests are unsupported) or any
                 # other unexpected status, restart the download from the beginning.
@@ -264,15 +291,52 @@ class Downloader:
                     download.size = _get_http_response_size(resume_resp)
                     first_resp = resume_resp
                 else:
-                    # If the resume request starts at the wrong location, fail
-                    # outright since the server is misbehaving.
-                    content_range = resume_resp.headers.get("Content-Range", "")
-                    resumed_at = content_range.lower().partition("bytes ")[2]
-                    resumed_at = resumed_at.partition("-")[0]
-                    if resumed_at and resumed_at != str(download.bytes_received):
-                        raise IncompleteDownloadError(download)
+                    content_range = _get_http_response_content_range(resume_resp)
+                    if content_range is None:
+                        logger.warning(
+                            "Discarding resume response with invalid Content-Range "
+                            "header."
+                        )
+                        resume_resp.close()
+                        continue
+
+                    resumed_at, resumed_to, total = content_range
+                    if resumed_at != download.bytes_received or total != download.size:
+                        logger.warning(
+                            "Discarding resume response with inconsistent "
+                            "Content-Range header."
+                        )
+                        resume_resp.close()
+                        continue
+
+                    expected_response_size = resumed_to - resumed_at + 1
+                    resume_start = resumed_at
+                    response_size = _get_http_response_size(resume_resp)
+                    if (
+                        "content-length" in resume_resp.headers
+                        and response_size != expected_response_size
+                    ):
+                        logger.warning(
+                            "Discarding resume response with inconsistent "
+                            "Content-Length header."
+                        )
+                        resume_resp.close()
+                        continue
 
                 self._process_response(download, resume_resp)
+                if (
+                    expected_response_size is not None
+                    and resume_start is not None
+                    and download.bytes_received - resume_start != expected_response_size
+                ):
+                    logger.warning(
+                        "Resume response body size did not match its declared "
+                        "Content-Range."
+                    )
+                    if download.bytes_received - resume_start > expected_response_size:
+                        download.output_file.seek(resume_start)
+                        download.output_file.truncate()
+                        download.bytes_received = resume_start
             except (
                 ConnectionFailedError,
                 ConnectionTimeoutError,
@@ -293,8 +357,8 @@ class Downloader:
                 #   handler since they occur while *streaming* a response.
                 continue
 
-        # No more resume attempts. Raise an error if the download is still incomplete.
-        if download.is_incomplete():
+        # No more resume attempts. Raise if the size does not match expectations.
+        if not download.is_complete():
             os.remove(download.output_file.name)
             raise IncompleteDownloadError(download)
 

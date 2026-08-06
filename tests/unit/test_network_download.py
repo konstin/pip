@@ -219,14 +219,34 @@ def test_parse_content_disposition(
             [],
             None,
         ),
-        # Incomplete download with resume retries
+        # A valid chunked 206 response does not need a Content-Length header.
         (
             5,
             [
                 ({"content-length": "36"}, 200, b"0cfa7e9d-1868-4dd7-9fb3-"),
-                ({"content-length": "12"}, 206, b"f2561d5dfd89"),
+                (
+                    {"content-range": "bytes 24-35/36"},
+                    206,
+                    b"f2561d5dfd89",
+                ),
             ],
             [(24, None)],
+            b"0cfa7e9d-1868-4dd7-9fb3-f2561d5dfd89",
+        ),
+        # Invalid resume metadata should be discarded, allowing a later retry
+        # from the same offset to complete the download safely.
+        (
+            5,
+            [
+                ({"content-length": "36"}, 200, b"0cfa7e9d-1868-4dd7-9fb3-"),
+                ({"content-length": "12"}, 206, b"XXXXXXXXXXXX"),
+                (
+                    {"content-range": "bytes 24-35/36"},
+                    206,
+                    b"f2561d5dfd89",
+                ),
+            ],
+            [(24, None), (24, None)],
             b"0cfa7e9d-1868-4dd7-9fb3-f2561d5dfd89",
         ),
         # If the server responds with 200 (e.g. no range header support or the file
@@ -256,7 +276,14 @@ def test_parse_content_disposition(
                     200,
                     b"new-0cfa7e9d-1868-4dd7-9fb3-f2561d5d",
                 ),
-                ({"content-length": "4"}, 206, b"fd89"),
+                (
+                    {
+                        "content-length": "4",
+                        "content-range": "bytes 36-39/40",
+                    },
+                    206,
+                    b"fd89",
+                ),
             ],
             [(24, None), (36, None)],
             b"new-0cfa7e9d-1868-4dd7-9fb3-f2561d5dfd89",
@@ -398,7 +425,9 @@ def test_downloader_resumes_on_protocol_error(tmpdir: Path) -> None:
 
     # Second response: successful resume
     resume_resp = MockResponse(b"f2561d5dfd89")
-    resume_resp.headers.update({"content-length": "12"})
+    resume_resp.headers.update(
+        {"content-length": "12", "content-range": "bytes 24-35/36"}
+    )
     resume_resp.status_code = 206
 
     _http_get_mock = MagicMock(side_effect=[broken_resp, resume_resp])
@@ -434,7 +463,9 @@ def test_downloader_retries_low_level_errors_during_resume(
 
     # Final resume that completes the file
     resume_resp = MockResponse(b"f2561d5dfd89")
-    resume_resp.headers.update({"content-length": "12"})
+    resume_resp.headers.update(
+        {"content-length": "12", "content-range": "bytes 24-35/36"}
+    )
     resume_resp.status_code = 206
 
     _http_get_mock = MagicMock(side_effect=[broken_resp, resume_error, resume_resp])
@@ -481,7 +512,9 @@ def test_downloader_retries_diagnostic_connection_errors_during_resume(
     broken_resp.status_code = 200
 
     resume_resp = MockResponse(b"f2561d5dfd89")
-    resume_resp.headers.update({"content-length": "12"})
+    resume_resp.headers.update(
+        {"content-length": "12", "content-range": "bytes 24-35/36"}
+    )
     resume_resp.status_code = 206
 
     _http_get_mock = MagicMock(side_effect=[broken_resp, resume_error, resume_resp])
@@ -548,11 +581,11 @@ def test_downloader_resumes_on_truncated_http_stream(
         assert f.read() == body
 
 
-def test_downloader_crashes_on_mismatched_resume_offset(tmpdir: Path) -> None:
+def test_downloader_rejects_mismatched_resume_offset(tmpdir: Path) -> None:
     """A 206 whose Content-Range starts at a different offset than requested
     must fail, otherwise the misplaced bytes would corrupt the file."""
     body = b"0cfa7e9d-1868-4dd7-9fb3-f2561d5dfd89"
-    session = PipSession(resume_retries=5)
+    session = PipSession(resume_retries=1)
     link = Link("http://example.com/foo.tgz")
     downloader = Downloader(session, "on")
 
@@ -571,8 +604,61 @@ def test_downloader_crashes_on_mismatched_resume_offset(tmpdir: Path) -> None:
 
     _http_get_mock = MagicMock(side_effect=[first, mismatched])
     with patch.object(Downloader, "_http_get", _http_get_mock):
-        with pytest.raises(IncompleteDownloadError):
-            downloader(link, str(tmpdir))
+        remove = MagicMock(return_value=None)
+        with patch("os.remove", remove):
+            with pytest.raises(IncompleteDownloadError):
+                downloader(link, str(tmpdir))
+
+    remove.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "resume_headers, resume_body",
+    [
+        ({"content-length": "12"}, b"XXXXXXXXXXXX"),
+        ({"content-range": "not a byte range"}, b"XXXXXXXXXXXX"),
+        ({"content-range": "bytes 24-35/37"}, b"XXXXXXXXXXXX"),
+        ({"content-range": "bytes 24-35/36"}, b"XXXXXXXXXXXXX"),
+        (
+            {
+                "content-length": "13",
+                "content-range": "bytes 24-35/36",
+            },
+            b"XXXXXXXXXXXX",
+        ),
+    ],
+    ids=[
+        "missing-content-range",
+        "malformed-content-range",
+        "mismatched-total",
+        "body-exceeds-content-range",
+        "mismatched-content-length",
+    ],
+)
+def test_downloader_rejects_inconsistent_resume_response(
+    resume_headers: dict[str, str], resume_body: bytes, tmpdir: Path
+) -> None:
+    body = b"0cfa7e9d-1868-4dd7-9fb3-f2561d5dfd89"
+    session = PipSession(resume_retries=1)
+    link = Link("http://example.com/foo.tgz")
+    downloader = Downloader(session, "on")
+
+    first = MockResponse(body[:24])
+    first.headers.update({"content-length": str(len(body))})
+    first.status_code = 200
+
+    resume = MockResponse(resume_body)
+    resume.headers.update(resume_headers)
+    resume.status_code = 206
+
+    _http_get_mock = MagicMock(side_effect=[first, resume])
+    with patch.object(Downloader, "_http_get", _http_get_mock):
+        remove = MagicMock(return_value=None)
+        with patch("os.remove", remove):
+            with pytest.raises(IncompleteDownloadError):
+                downloader(link, str(tmpdir))
+
+    remove.assert_called_once()
 
 
 def test_downloader_without_content_length(tmpdir: Path) -> None:
@@ -611,7 +697,9 @@ def test_resumed_download_caching(tmpdir: Path) -> None:
     incomplete_resp.status_code = 200
 
     resume_resp = MockResponse(b"f2561d5dfd89")
-    resume_resp.headers.update({"content-length": "12"})
+    resume_resp.headers.update(
+        {"content-length": "12", "content-range": "bytes 24-35/36"}
+    )
     resume_resp.status_code = 206
 
     responses = [incomplete_resp, resume_resp]

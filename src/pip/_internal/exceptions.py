@@ -965,8 +965,7 @@ class InvalidInstalledPackage(DiagnosticPipError):
 
 
 class IncompleteDownloadError(DiagnosticPipError):
-    """Raised when the downloader receives fewer bytes than advertised
-    in the Content-Length header."""
+    """Raised when the downloaded size differs from the expected size."""
 
     reference = "incomplete-download"
 
@@ -986,15 +985,18 @@ class IncompleteDownloadError(DiagnosticPipError):
             retry_status = ""
             hint = "Consider using --resume-retries to enable download resumption."
         message = Text(
-            f"Download failed {retry_status}because not enough bytes "
-            f"were received ({download_status})"
+            f"Download failed {retry_status}because the downloaded data's size "
+            f"did not match the expected size ({download_status})"
         )
 
         super().__init__(
             message=message,
             context=f"URL: {download.link.redacted_url}",
             hint_stmt=hint,
-            note_stmt="This is an issue with network connectivity, not pip.",
+            note_stmt=(
+                "This is an issue with network connectivity or the server response, "
+                "not pip."
+            ),
         )
 
 
